@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+#
+# reflectorcn - Speed-test and auto-switch archlinuxcn mirrors
+#
+# Usage:
+#   reflectorcn                 Speed-test and rewrite the archlinuxcn mirrorlist (needs root)
+#   reflectorcn --test          Only speed-test, print results, write nothing
+#   reflectorcn --show          Show current archlinuxcn mirror configuration
+#   reflectorcn --n 5           Write the fastest 5 mirrors (default 3)
+#   reflectorcn --timeout 10    Per-mirror speed-test timeout in seconds (default 8)
+#   reflectorcn --help          Show this help
+#
+# Notes:
+#   - Candidate mirrors are defined in the MIRRORS array below; add/remove as needed
+#   - Speed-test target: <mirror>/x86_64/archlinuxcn.db (archlinuxcn package DB)
+#   - Result is written to /etc/pacman.d/archlinuxcn-mirrorlist
+#   - Also rewrites the [archlinuxcn] section of /etc/pacman.conf to use
+#     Include = /etc/pacman.d/archlinuxcn-mirrorlist
+#     (If the Server lines are inline, they are replaced; afterwards you only
+#      need to edit the mirrorlist file to change mirrors.)
+#
+# Tip: install to /usr/local/bin so both your user and sudo can run it:
+#   sudo install -m 755 reflectorcn /usr/local/bin/reflectorcn
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Configuration: candidate archlinuxcn mirrors (edit as needed)
+# ---------------------------------------------------------------------------
+MIRRORS=(
+    "https://repo.archlinuxcn.org"
+    "https://mirrors.ustc.edu.cn/archlinuxcn"
+    "https://mirrors.tuna.tsinghua.edu.cn/archlinuxcn"
+    "https://mirrors.hit.edu.cn/archlinuxcn"
+    "https://repo.huaweicloud.com/archlinuxcn"
+    "https://mirrors.sjtug.sjtu.edu.cn/archlinuxcn"
+    "https://mirrors.nju.edu.cn/archlinuxcn"
+    "https://mirrors.aliyun.com/archlinuxcn"
+    "https://mirrors.geekpie.club/archlinuxcn"
+    "https://mirrors.sustech.edu.cn/archlinuxcn"
+)
+
+MIRRORLIST="/etc/pacman.d/archlinuxcn-mirrorlist"
+PACMAN_CONF="/etc/pacman.conf"
+DB_PATH="x86_64/archlinuxcn.db"      # file used for speed testing
+
+N_DEFAULT=3
+TIMEOUT_DEFAULT=8
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+ACTION="switch"   # switch | test | show
+N="$N_DEFAULT"
+TIMEOUT="$TIMEOUT_DEFAULT"
+
+usage() {
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --test)   ACTION="test" ;;
+        --show)   ACTION="show" ;;
+        --n)      N="$2"; shift ;;
+        --timeout) TIMEOUT="$2"; shift ;;
+        --help|-h) usage ;;
+        *) echo "Unknown argument: $1" >&2; usage ;;
+    esac
+    shift
+done
+
+# ---------------------------------------------------------------------------
+# Speed test: returns bytes/s
+# ---------------------------------------------------------------------------
+speed_of() {
+    local mirror="$1"
+    curl -o /dev/null -s -w "%{speed_download}" \
+        --max-time "$TIMEOUT" \
+        --connect-timeout 5 \
+        "$mirror/$DB_PATH" 2>/dev/null || echo 0
+}
+
+# ---------------------------------------------------------------------------
+# Speed test all mirrors and print results
+# ---------------------------------------------------------------------------
+measure() {
+    local mirror speed
+    local -a mirrors speeds
+    echo "Speed-testing ${#MIRRORS[@]} archlinuxcn mirrors (up to ${TIMEOUT}s each)..."
+    for mirror in "${MIRRORS[@]}"; do
+        speed=$(speed_of "$mirror")
+        printf "%-50s %10.0f B/s\n" "$mirror" "$speed"
+        mirrors+=("$mirror")
+        speeds+=("$speed")
+    done
+    # Sort by speed descending
+    echo
+    echo "===== Sorted by speed ====="
+    local i j
+    local -a order=( "${!mirrors[@]}" )
+    for ((i=0; i<${#order[@]}; i++)); do
+        for ((j=i+1; j<${#order[@]}; j++)); do
+            if (( $(echo "${speeds[${order[$j]}]} > ${speeds[${order[$i]}]}" | bc -l 2>/dev/null || echo 0) )); then
+                local tmp="${order[$i]}"; order[$i]="${order[$j]}"; order[$j]="$tmp"
+            fi
+        done
+    done
+    SORTED=()
+    for i in "${order[@]}"; do
+        SORTED+=("${mirrors[$i]}")
+    done
+    for i in "${!SORTED[@]}"; do
+        printf "%2d. %-50s %10.0f B/s\n" $((i+1)) "${SORTED[$i]}" "${speeds[${order[$i]}]}"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Write mirrorlist and update pacman.conf
+# ---------------------------------------------------------------------------
+apply() {
+    local top=("${SORTED[@]:0:$N}")
+    echo
+    echo "Writing the fastest $N mirrors to $MIRRORLIST"
+    if [[ -w "$MIRRORLIST" ]] || [[ -w "$(dirname "$MIRRORLIST")" ]]; then
+        :
+    else
+        echo "Root privileges are required to write $MIRRORLIST" >&2
+        exit 1
+    fi
+
+    # Backup originals
+    [[ -f "$MIRRORLIST" ]] && cp "$MIRRORLIST" "${MIRRORLIST}.bak" 2>/dev/null || true
+    cp "$PACMAN_CONF" "${PACMAN_CONF}.bak" 2>/dev/null || true
+
+    # 1. Write the mirrorlist
+    {
+        echo "# Generated by reflectorcn on $(date '+%Y-%m-%d %H:%M:%S %Z')"
+        echo "# Top $N archlinuxcn mirrors by speed"
+        for m in "${top[@]}"; do
+            echo "Server = $m/\$arch"
+        done
+    } > "$MIRRORLIST"
+
+    # 2. Update the [archlinuxcn] section of pacman.conf to use Include
+    #    Remove any Server = lines inside that section and replace with Include
+    awk '
+        $0 ~ /^\[archlinuxcn\]/ { inblock=1; inc_written=0; print; next }
+        inblock && $0 ~ /^\[/ { inblock=0 }
+        inblock && $0 ~ /^Server[[:space:]]*=/ {
+            if (!inc_written) { print "Include = '"$MIRRORLIST"'"; inc_written=1 }
+            next
+        }
+        { print }
+    ' "$PACMAN_CONF" > "${PACMAN_CONF}.tmp" && mv "${PACMAN_CONF}.tmp" "$PACMAN_CONF"
+
+    echo "Updated:"
+    echo "  $MIRRORLIST"
+    echo "  $PACMAN_CONF"
+    echo
+    echo "Verification:"
+    grep -A8 '^\[archlinuxcn\]' "$PACMAN_CONF"
+}
+
+# ---------------------------------------------------------------------------
+# Show current configuration
+# ---------------------------------------------------------------------------
+show_current() {
+    echo "===== [archlinuxcn] section in $PACMAN_CONF ====="
+    grep -A20 '^\[archlinuxcn\]' "$PACMAN_CONF"
+    echo
+    if [[ -f "$MIRRORLIST" ]]; then
+        echo "===== $MIRRORLIST ====="
+        cat "$MIRRORLIST"
+    else
+        echo "($MIRRORLIST does not exist; mirrors are still inline in pacman.conf)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main dispatch
+# ---------------------------------------------------------------------------
+case "$ACTION" in
+    show)
+        show_current
+        ;;
+    test)
+        measure
+        ;;
+    switch)
+        measure
+        apply
+        echo
+        echo "Done. Run 'sudo pacman -Syy' to refresh, then test your download."
+        ;;
+esac
